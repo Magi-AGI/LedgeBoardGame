@@ -1502,6 +1502,11 @@ namespace Magi.LedgeBoardGame
             int darkLeftOrigin = 0;
             var hopOrigin = from;
             int successfulHops = 0;
+            // Did the LAST traversed hop actually land counters? A clash-only
+            // final hop traverses (so it still drives the log/animation to its
+            // destination) but leaves none of the mover's counters there, which
+            // changes cross-board visitor presentation.
+            bool finalHopLanded = false;
             // Seat is latched BEFORE the first MoveToken call. GameRules.MoveToken
             // never transitions turns on its own (only EndTurn does), but taking
             // the reading once up front keeps the shadow submissions on the right
@@ -1553,16 +1558,34 @@ namespace Magi.LedgeBoardGame
                     darkLeftOrigin = hopDark;
                 }
 
+                // The hop was TRAVERSED: the counters left hopOrigin and resolved
+                // at hopTarget, whether they landed there or annihilated on
+                // arrival. Presentation state is therefore advanced here, BEFORE
+                // the landed check below — the event log, the animation endpoint
+                // and the waypoint count all describe where the counters actually
+                // went. Recording it after the clash-only break reported a
+                // zero-distance "from → from" move and tweened on the source tile.
+                successfulHops = hop + 1;
+                hopOrigin = hopTarget;
+
                 // Clash-only hop: our counters annihilated 1-to-1 and none landed,
-                // so the mover never arrived at hopTarget and cannot continue the
+                // so the mover does not CONTROL hopTarget and cannot continue the
                 // path from here. Same guard, same shared GameRules.MoveLanded
                 // predicate, and the same position in the loop as
                 // ExecuteStackMoveNetwork — without it the chain walked on from an
-                // unreached space and the next hop's carried count was read off a
-                // stack holding the OPPONENT's surviving counters.
-                if (landedLight + landedDark == 0) break;
+                // uncontrolled space and the next hop's carried count was read off
+                // a stack holding the OPPONENT's surviving counters.
+                if (landedLight + landedDark == 0)
+                {
+                    finalHopLanded = false;
+                    // Nothing of the mover's survived at hopTarget, so the flying
+                    // stack empties there. It must NOT inherit the carried count
+                    // off the destination stack: that stack is the opponent's.
+                    waypointStacks.Add((0, 0));
+                    break;
+                }
 
-                successfulHops = hop + 1;
+                finalHopLanded = true;
 
                 // Carried count for the next hop is the full stack sitting at hopTarget —
                 // post-pickup, post-clash. Using board state here means a 3-stack passing
@@ -1573,7 +1596,6 @@ namespace Magi.LedgeBoardGame
                 lightCarried = targetStack?.LightCount ?? hopLight;
                 darkCarried = targetStack?.DarkCount ?? hopDark;
                 waypointStacks.Add((lightCarried, darkCarried));
-                hopOrigin = hopTarget;
             }
 
             if (lightLeftOrigin + darkLeftOrigin == 0)
@@ -1600,7 +1622,17 @@ namespace Magi.LedgeBoardGame
                 LogEvent($"{mover.Name} moved {FormatStackCounts(lightMoved, darkMoved)}: {FormatSpace(from)} → {FormatSpace(animationEnd)}");
             }
             // Local/hot-seat only — see TryShowCrossBoardVisitor's contract.
-            TryShowCrossBoardVisitor(from, animationEnd);
+            // A clash-only final hop leaves zero visitor counters on the host
+            // board, so there is nothing to attribute: showing the pill/glow
+            // would mark a space the visitor does not occupy or control.
+            if (finalHopLanded)
+            {
+                TryShowCrossBoardVisitor(from, animationEnd);
+            }
+            else
+            {
+                ClearAllVisitorStates();
+            }
             ClearMovementSelection();
             UpdateStatusUI();
             if (fromView != null)
@@ -1758,13 +1790,23 @@ namespace Magi.LedgeBoardGame
 
                 if (hopLight + hopDark == 0) break;
 
+                // The hop was TRAVERSED (submitted and resolved at hopTarget),
+                // so the narration/tween endpoint advances here, BEFORE the
+                // landed check. A clash-only hop still moved counters off
+                // hopOrigin and annihilated at hopTarget; leaving lastReachedHop
+                // behind made the echo narration and PlayNetworkMoveTween report
+                // a zero-distance "from → from" move.
+                hopOrigin = hopTarget;
+                lastReachedHop = hopTarget;
+                successfulHops = hop + 1;
+
                 // Clash-only hop: counters were submitted (server will echo the
-                // clash) but none of ours landed, so the player did not arrive
-                // at hopTarget and cannot continue the path from here. Matches
+                // clash) but none of ours landed, so the player does not CONTROL
+                // hopTarget and cannot continue the path from here. Matches
                 // IsSpaceControlled's Clear-excludes-control invariant via the
                 // shared GameRules.MoveLanded predicate; without this,
-                // lastReachedHop would drift forward to a space the player
-                // didn't actually reach and "partial" logs would lie. The Local
+                // carriedLight/carriedDark for the next hop would be read off a
+                // stack holding the OPPONENT's surviving counters. The Local
                 // path applies the identical guard at the identical point.
                 if (landedLight + landedDark == 0) break;
 
@@ -1775,9 +1817,6 @@ namespace Magi.LedgeBoardGame
                 var targetStack = targetBoard?.GetStack(hopTarget.Id);
                 carriedLight = targetStack?.LightCount ?? hopLight;
                 carriedDark = targetStack?.DarkCount ?? hopDark;
-                hopOrigin = hopTarget;
-                lastReachedHop = hopTarget;
-                successfulHops = hop + 1;
             }
 
             if (totalLightSubmitted + totalDarkSubmitted > 0)

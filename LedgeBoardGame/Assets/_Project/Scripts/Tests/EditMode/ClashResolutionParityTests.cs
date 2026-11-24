@@ -193,6 +193,46 @@ namespace Magi.LedgeBoardGame.Tests.EditMode
             Assert.AreEqual(2, landedOn.DarkCount, "What remains is the opponent's");
         }
 
+        /// The own-board case the enemy-board test above cannot reach.
+        /// GameRules.IsSpaceControlled always grants control of your OWN board,
+        /// so the rules layer does NOT refuse the continuation here — the
+        /// controller's landed guard is the only thing stopping the chain. This
+        /// is the trap: after a clash-only hop the destination holds the
+        /// OPPONENT's surviving counters, and a chain that walked on would pick
+        /// those up and carry them forward as if they were the mover's.
+        [Test]
+        public void OwnBoard_ClashOnlyHop_RulesStillAllowContinuation_SoGuardIsLoadBearing()
+        {
+            var own = _gameState.GetBoard(0);
+            for (int i = 1; i <= 4; i++)
+                own.SpaceMetadata[i] = new SpaceMeta(SpaceType.InnerBridge, 1, i - 1);
+            own.Adjacency[1] = new List<int> { 2 };
+            own.Adjacency[2] = new List<int> { 1, 3 };
+            own.Adjacency[3] = new List<int> { 2 };
+
+            // 2 Light over a Light bottom: the lock invariant reserves the
+            // bottom counter, so exactly one is movable (TokenStack.CanMove).
+            own.SetStack(1, new TokenStack(2, 0, Tone.Light));
+            own.SetStack(2, new TokenStack(0, 3, Tone.Dark));
+
+            var first = _rules.MoveToken(_gameState, new SpaceId(0, 1), new SpaceId(0, 2), Tone.Light);
+
+            Assert.IsNotNull(first, "The hop itself is legal");
+            Assert.AreEqual(MoveResult.Clear, first.Result, "It clashed 1-to-1");
+            Assert.IsFalse(GameRules.MoveLanded(first), "Nothing of the mover's landed");
+
+            var landedOn = own.GetStack(2);
+            Assert.AreEqual(0, landedOn.LightCount, "None of the mover's counters are there");
+            Assert.AreEqual(2, landedOn.DarkCount, "The survivors are the opponent's");
+
+            // On the mover's own board the rules layer permits the next hop, so
+            // only the controller's MoveLanded guard prevents the chain from
+            // carrying the opponent's 2 Dark counters onward.
+            Assert.IsTrue(
+                _rules.CanMoveToken(_gameState, new SpaceId(0, 2), new SpaceId(0, 3), Tone.Dark),
+                "Own-board control is granted by ownership, so the rules do not refuse here");
+        }
+
         // -- Local/Network structural parity -------------------------------
 
         /// The two execution paths are private methods on a MonoBehaviour, so
@@ -232,6 +272,50 @@ namespace Magi.LedgeBoardGame.Tests.EditMode
                 "Local must not re-derive the landed test inline");
             Assert.That(networkBody, Does.Not.Contain("Result != MoveResult.Clear"),
                 "Network must not re-derive the landed test inline");
+        }
+
+        /// Ordering guard for the presentation regression the landed break
+        /// originally introduced. A clash-only hop IS traversed: the counters
+        /// left hopOrigin and resolved at hopTarget. Only the *continuation* is
+        /// forbidden. So the progress/endpoint assignments must happen BEFORE
+        /// the landed break, otherwise the move logs and animates as a
+        /// zero-distance "from → from" on the source tile.
+        ///
+        /// This stays structural for the same reason as the test above (both
+        /// paths are private MonoBehaviour methods), but it pins placement
+        /// rather than mere presence, which is what the earlier version missed.
+        [Test]
+        public void BothExecutionPaths_AdvanceTheEndpointBeforeTheLandedBreak()
+        {
+            var source = Path.Combine(
+                Application.dataPath, "_Project", "Scripts", "Scripts", "GameController.cs");
+            Assert.IsTrue(File.Exists(source), $"Expected GameController at {source}");
+            var text = File.ReadAllText(source);
+
+            int localIndex = text.IndexOf("private void ExecuteStackMove(", System.StringComparison.Ordinal);
+            int networkIndex = text.IndexOf("private void ExecuteStackMoveNetwork(", System.StringComparison.Ordinal);
+            Assert.Greater(localIndex, -1, "Local execution path not found");
+            Assert.Greater(networkIndex, -1, "Network execution path not found");
+
+            var localBody = text.Substring(localIndex, networkIndex - localIndex);
+            var networkBody = text.Substring(networkIndex);
+
+            AssertEndpointPrecedesBreak(localBody, "hopOrigin = hopTarget;", "Local");
+            AssertEndpointPrecedesBreak(localBody, "successfulHops = hop + 1;", "Local");
+            AssertEndpointPrecedesBreak(networkBody, "lastReachedHop = hopTarget;", "Network");
+            AssertEndpointPrecedesBreak(networkBody, "successfulHops = hop + 1;", "Network");
+        }
+
+        private static void AssertEndpointPrecedesBreak(string body, string assignment, string label)
+        {
+            int guardIndex = body.IndexOf("landedLight + landedDark == 0", System.StringComparison.Ordinal);
+            int assignIndex = body.IndexOf(assignment, System.StringComparison.Ordinal);
+
+            Assert.Greater(guardIndex, -1, $"{label}: landed guard not found");
+            Assert.Greater(assignIndex, -1, $"{label}: expected '{assignment}'");
+            Assert.Less(assignIndex, guardIndex,
+                $"{label}: '{assignment}' must precede the clash-only break, " +
+                "otherwise a clash-only hop reports and animates the wrong destination");
         }
     }
 }

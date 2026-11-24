@@ -33,6 +33,21 @@ namespace Magi.LedgeBoardGame.Tests.EditMode
             return Assert.Catch(() => LedgeSpecValidator.Validate(spec));
         }
 
+        /// A spec whose config/board/rings are structurally PRESENT, so
+        /// ValidateStructure gets past them and reaches the phases/moves
+        /// guards. Content correctness is irrelevant here: ValidateStructure
+        /// runs in full before ValidateBoardConfig, so these tests reach the
+        /// section they target without having to spell out a legal 49-space
+        /// board. `extraSections` is appended as raw JSON members.
+        private static string ValidBoardOnlySpec(string extraSections = null)
+        {
+            const string board =
+                "\"config\":{\"board\":{\"spaces\":49,\"rings\":[{\"name\":\"center\",\"spaceIds\":[0]}]}}";
+            return string.IsNullOrEmpty(extraSections)
+                ? "{" + board + "}"
+                : "{" + board + "," + extraSections + "}";
+        }
+
         /// The premise: empty JSON really does deserialize to all-null sections
         /// rather than being saved by default initializers. If LedgeGameSpec
         /// ever gains defaults, this test fails and the rest of the fixture
@@ -115,7 +130,9 @@ namespace Magi.LedgeBoardGame.Tests.EditMode
         }
 
         /// Deeply nested emptiness must not reach the board-content checks as
-        /// a dereference either.
+        /// a dereference either. Pinned to the structural message: with only
+        /// `InvalidOperationException` asserted this passed in the RED run too,
+        /// because the old code failed on `spaces != 49` before reaching rings.
         [Test]
         public void Validate_EmptyNestedObjects_ThrowsInvalidOperation()
         {
@@ -123,6 +140,39 @@ namespace Magi.LedgeBoardGame.Tests.EditMode
 
             Assert.IsInstanceOf<InvalidOperationException>(ex,
                 "A board object with no fields is a validation failure");
+            Assert.That(ex.Message, Does.Contain("rings"),
+                "Must fail on the missing structural section, not the space count");
+        }
+
+        /// The structural guards for phases/moves need a spec that is otherwise
+        /// complete, otherwise the missing config/board/rings checks fire first
+        /// and these branches are never reached.
+        [Test]
+        public void Validate_MissingPhases_ThrowsInvalidOperationNamingPhases()
+        {
+            var ex = Capture(ValidBoardOnlySpec());
+
+            Assert.IsInstanceOf<InvalidOperationException>(ex);
+            Assert.That(ex.Message, Does.Contain("phases"));
+        }
+
+        [Test]
+        public void Validate_NullPhaseEntry_ThrowsInvalidOperationNamingPhases()
+        {
+            var ex = Capture(ValidBoardOnlySpec("\"phases\":[null],\"moves\":{}"));
+
+            Assert.IsInstanceOf<InvalidOperationException>(ex);
+            Assert.That(ex.Message, Does.Contain("phases"));
+        }
+
+        [Test]
+        public void Validate_MissingMoves_ThrowsInvalidOperationNamingMoves()
+        {
+            var ex = Capture(ValidBoardOnlySpec(
+                "\"phases\":[{\"name\":\"placement\"}]"));
+
+            Assert.IsInstanceOf<InvalidOperationException>(ex);
+            Assert.That(ex.Message, Does.Contain("moves"));
         }
 
         /// Structural guards must not mask the pre-existing content checks:

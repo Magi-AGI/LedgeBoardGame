@@ -159,6 +159,11 @@ namespace Magi.LedgeBoardGame.Tests.EditMode
             var client = new GameState(Player.BuildDefaultRoster(3), null);
             var server = new GameState(Player.BuildDefaultRoster(3), null);
             server.Players[2].IsHuman = false;
+            // Perturb the client's seat->board mapping so the assertion below
+            // actually exercises the copy. With both rosters built identically
+            // it passed even when CopyFrom omitted BoardId entirely.
+            client.Players[1].BoardId = 99;
+            client.Players[2].BoardId = 99;
 
             client.CopyFrom(server);
 
