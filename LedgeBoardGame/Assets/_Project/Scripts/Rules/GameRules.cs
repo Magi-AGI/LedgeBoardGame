@@ -495,6 +495,24 @@ namespace Magi.LedgeBoardGame.Rules
             }
         }
 
+        /// Did this resolved move actually put a counter on its destination?
+        ///
+        /// A Clear result means the entering counter annihilated 1-to-1 with an
+        /// opposing counter and did not land, so the mover never arrived at the
+        /// destination. This is the single definition of "landed" shared by
+        /// IsSpaceControlled (Clear confers no control) and both of
+        /// GameController's stack-move execution paths (a clash-only hop
+        /// terminates the chain, because you cannot continue from a space you
+        /// did not reach). Keeping it in one place is the point: the Local and
+        /// Network paths previously each re-derived this and disagreed —
+        /// Network tested landings while Local tested mere submissions, so a
+        /// local multi-hop chain walked on past a hop where nothing of the
+        /// mover's survived.
+        public static bool MoveLanded(Move move)
+        {
+            return move != null && move.Result != MoveResult.Clear;
+        }
+
         private bool IsSpaceControlled(GameState gameState, SpaceId space, int playerId)
         {
             var board = gameState.GetBoard(space.BoardId);
@@ -510,7 +528,7 @@ namespace Magi.LedgeBoardGame.Rules
             // by MoveToken, so Clear unambiguously means "0 counters landed from this move."
             foreach (var move in gameState.CurrentTurnMoves)
             {
-                if (move.To.Equals(space) && move.Result != MoveResult.Clear)
+                if (move.To.Equals(space) && MoveLanded(move))
                     return true;
             }
 

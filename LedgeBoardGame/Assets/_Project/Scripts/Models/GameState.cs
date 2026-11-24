@@ -321,22 +321,21 @@ namespace Magi.LedgeBoardGame.Models
             // session open and only flips IsConnected flags thereafter.
             while (Players.Count < other.Players.Count)
             {
-                var src = other.Players[Players.Count];
-                Players.Add(new Player
-                {
-                    Id = src.Id,
-                    Name = src.Name,
-                    BoardId = src.BoardId,
-                    IsHuman = src.IsHuman,
-                    IsEliminated = src.IsEliminated,
-                    IsConnected = src.IsConnected
-                });
+                var grown = new Player();
+                grown.CopyFrom(other.Players[Players.Count]);
+                Players.Add(grown);
             }
 
+            // Reconcile the seats the client already had. This carries the SAME
+            // field set as the growth branch above (Player.CopyFrom is the one
+            // definition) — previously it refreshed only IsEliminated and
+            // IsConnected, so a server-authoritative Name/BoardId/IsHuman value
+            // reached appended seats but never pre-existing ones, and a rename
+            // echoed through a full snapshot was dropped for every seat the
+            // client already knew about.
             for (int i = 0; i < Players.Count && i < other.Players.Count; i++)
             {
-                Players[i].IsEliminated = other.Players[i].IsEliminated;
-                Players[i].IsConnected = other.Players[i].IsConnected;
+                Players[i].CopyFrom(other.Players[i]);
             }
 
             while (Boards.Count < other.Boards.Count)

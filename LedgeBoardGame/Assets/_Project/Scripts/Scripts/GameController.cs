@@ -1519,18 +1519,24 @@ namespace Magi.LedgeBoardGame
                 var hopTarget = path[hop];
                 int hopLight = 0;
                 int hopDark = 0;
+                int landedLight = 0;
+                int landedDark = 0;
                 for (int i = 0; i < lightCarried; i++)
                 {
-                    if (_rules.MoveToken(_gameState, hopOrigin, hopTarget, Tone.Light) == null) break;
+                    var resolved = _rules.MoveToken(_gameState, hopOrigin, hopTarget, Tone.Light);
+                    if (resolved == null) break;
                     hopLight++;
+                    if (GameRules.MoveLanded(resolved)) landedLight++;
                     // One shadow submission per single-counter commit — matches the
                     // one-action-per-MoveToken shape the server rules adapter sees.
                     _shadowSink?.ShadowMove(moverSeatIndex, BuildCurrentSpecState(), hopOrigin, hopTarget, Tone.Light);
                 }
                 for (int i = 0; i < darkCarried; i++)
                 {
-                    if (_rules.MoveToken(_gameState, hopOrigin, hopTarget, Tone.Dark) == null) break;
+                    var resolved = _rules.MoveToken(_gameState, hopOrigin, hopTarget, Tone.Dark);
+                    if (resolved == null) break;
                     hopDark++;
+                    if (GameRules.MoveLanded(resolved)) landedDark++;
                     _shadowSink?.ShadowMove(moverSeatIndex, BuildCurrentSpecState(), hopOrigin, hopTarget, Tone.Dark);
                 }
 
@@ -1539,11 +1545,22 @@ namespace Magi.LedgeBoardGame
                 // Record how many left the original source at the first successful hop;
                 // subsequent hops carry forward whatever survived ResolveEntry clashes
                 // plus any same-tone counters picked up at each pass-through space.
+                // Counters that clashed still LEFT the source, so this is recorded
+                // before the landed check below.
                 if (hop == 0)
                 {
                     lightLeftOrigin = hopLight;
                     darkLeftOrigin = hopDark;
                 }
+
+                // Clash-only hop: our counters annihilated 1-to-1 and none landed,
+                // so the mover never arrived at hopTarget and cannot continue the
+                // path from here. Same guard, same shared GameRules.MoveLanded
+                // predicate, and the same position in the loop as
+                // ExecuteStackMoveNetwork — without it the chain walked on from an
+                // unreached space and the next hop's carried count was read off a
+                // stack holding the OPPONENT's surviving counters.
+                if (landedLight + landedDark == 0) break;
 
                 successfulHops = hop + 1;
 
@@ -1707,7 +1724,7 @@ namespace Magi.LedgeBoardGame
                     var resolved = _rules.MoveToken(speculative, hopOrigin, hopTarget, Tone.Light);
                     if (resolved == null) break;
                     hopLight++;
-                    if (resolved.Result != MoveResult.Clear) landedLight++;
+                    if (GameRules.MoveLanded(resolved)) landedLight++;
                     if (_shadowSink != null
                         && _shadowSink.SubmitMove(seatIndex, hopOrigin, hopTarget, Tone.Light))
                     {
@@ -1725,7 +1742,7 @@ namespace Magi.LedgeBoardGame
                     var resolved = _rules.MoveToken(speculative, hopOrigin, hopTarget, Tone.Dark);
                     if (resolved == null) break;
                     hopDark++;
-                    if (resolved.Result != MoveResult.Clear) landedDark++;
+                    if (GameRules.MoveLanded(resolved)) landedDark++;
                     if (_shadowSink != null
                         && _shadowSink.SubmitMove(seatIndex, hopOrigin, hopTarget, Tone.Dark))
                     {
@@ -1744,9 +1761,11 @@ namespace Magi.LedgeBoardGame
                 // Clash-only hop: counters were submitted (server will echo the
                 // clash) but none of ours landed, so the player did not arrive
                 // at hopTarget and cannot continue the path from here. Matches
-                // IsSpaceControlled's Clear-excludes-control invariant; without
-                // this, lastReachedHop would drift forward to a space the
-                // player didn't actually reach and "partial" logs would lie.
+                // IsSpaceControlled's Clear-excludes-control invariant via the
+                // shared GameRules.MoveLanded predicate; without this,
+                // lastReachedHop would drift forward to a space the player
+                // didn't actually reach and "partial" logs would lie. The Local
+                // path applies the identical guard at the identical point.
                 if (landedLight + landedDark == 0) break;
 
                 // Next hop carries the full stack at hopTarget — post-clash,
