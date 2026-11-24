@@ -1616,6 +1616,16 @@ namespace Magi.LedgeBoardGame
             // successful hop), not necessarily the clicked destination. If the chain
             // failed partway, animate only up to the last successful hop.
             var animationEnd = hopOrigin;
+
+            // PushMoveUndo ran BEFORE execution with the CLICKED destination, but a
+            // chain truncated by a clash-only hop never touched that space. Left
+            // alone, Undo tweens home from a space the counters never reached and
+            // drains its displayed counters — for A->B->C annihilated at B, from C,
+            // whose counters belong to someone else. Presentation fields only: the
+            // frame's pre-move snapshot is untouched, so ApplyUndoState still
+            // restores the exact prior state.
+            RetargetMoveUndoPresentation(animationEnd);
+
             var mover = _gameState.GetCurrentPlayer();
             if (mover != null)
             {
@@ -2751,6 +2761,62 @@ namespace Magi.LedgeBoardGame
             });
         }
 
+        /// Points the pending move frame's reverse-tween presentation at the space
+        /// the chain actually terminated on, which is not the clicked destination
+        /// when a clash-only hop truncated the path. Presentation metadata only:
+        /// State is deliberately left as the pre-move clone, so undo restoration
+        /// semantics are unchanged.
+        private void RetargetMoveUndoPresentation(SpaceId executedTo)
+        {
+            if (_undoStack.Count == 0)
+                return;
+
+            var frame = _undoStack.Peek();
+            if (!frame.HasAnimation)
+                return;
+
+            frame.To = executedTo;
+            _undoStack.Pop();
+            _undoStack.Push(frame);
+        }
+
+        /// What the undo start space should display while the stack flies home:
+        /// the live stack minus whatever THIS move deposited there, derived by
+        /// diffing the live board against the frame's pre-move snapshot. The old
+        /// code removed the flying counts unconditionally, which erased counters
+        /// the move never put there — on a clash-only terminus the survivors are
+        /// the opponent's, and draining them misreports the board mid-tween.
+        /// Falls back to the flying counts when no snapshot stack is available.
+        public static TokenStack BuildReverseTweenDrain(
+            TokenStack live, TokenStack beforeMove, int flyingLight, int flyingDark)
+        {
+            if (live == null)
+                return null;
+
+            int drainLight;
+            int drainDark;
+            if (beforeMove == null)
+            {
+                drainLight = flyingLight;
+                drainDark = flyingDark;
+            }
+            else
+            {
+                drainLight = live.LightCount - beforeMove.LightCount;
+                drainDark = live.DarkCount - beforeMove.DarkCount;
+            }
+
+            if (drainLight < 0) drainLight = 0;
+            if (drainDark < 0) drainDark = 0;
+            if (drainLight > live.LightCount) drainLight = live.LightCount;
+            if (drainDark > live.DarkCount) drainDark = live.DarkCount;
+
+            var draining = live.Clone();
+            for (int i = 0; i < drainLight; i++) draining.RemoveOne(Tone.Light);
+            for (int i = 0; i < drainDark; i++) draining.RemoveOne(Tone.Dark);
+            return draining;
+        }
+
         /// Local mid-turn rewind. Only valid when this client holds the current turn
         /// (IsLocalSeatsTurn()) — the undo stack is a per-seat, pre-submit buffer and
         /// cannot rewind commits made by another player. Under the future server-
@@ -2865,13 +2931,10 @@ namespace Magi.LedgeBoardGame
             if (toView != null)
             {
                 var destStack = _gameState.GetBoard(frame.To.BoardId)?.GetStack(frame.To.Id);
-                if (destStack != null)
-                {
-                    var draining = destStack.Clone();
-                    for (int i = 0; i < frame.Light; i++) draining.RemoveOne(Tone.Light);
-                    for (int i = 0; i < frame.Dark; i++) draining.RemoveOne(Tone.Dark);
+                var beforeMove = frame.State?.GetBoard(frame.To.BoardId)?.GetStack(frame.To.Id);
+                var draining = BuildReverseTweenDrain(destStack, beforeMove, frame.Light, frame.Dark);
+                if (draining != null)
                     toView.UpdateTokenDisplay(draining);
-                }
             }
 
             _moveInProgress = true;

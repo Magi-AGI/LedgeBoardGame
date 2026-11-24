@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Text.RegularExpressions;
 using NUnit.Framework;
 using UnityEngine;
@@ -316,6 +317,146 @@ namespace Magi.LedgeBoardGame.Tests.EditMode
             Assert.Less(assignIndex, guardIndex,
                 $"{label}: '{assignment}' must precede the clash-only break, " +
                 "otherwise a clash-only hop reports and animates the wrong destination");
+        }
+
+        // -- Undo presentation after a truncated chain ---------------------
+
+        /// The undo frame is pushed BEFORE execution, carrying the space the
+        /// player clicked. A clash-only hop truncates the chain earlier, so that
+        /// clicked space was never reached: the reverse tween would start there
+        /// and drain its displayed counters, which on an unvisited space belong
+        /// to somebody else. Retargeting must move the presentation endpoint to
+        /// the executed terminus while leaving the pre-move snapshot — the thing
+        /// state restoration actually replays — byte-for-byte intact.
+        [Test]
+        public void TruncatedChain_RetargetsUndoPresentation_ButNotTheRestoredState()
+        {
+            var enemy = _gameState.GetBoard(1);
+            enemy.SetStack(1, new TokenStack(2, 0, Tone.Light));   // A: the mover
+            enemy.SetStack(2, new TokenStack(0, 4, Tone.Dark));    // B: clash terminus
+            enemy.SetStack(3, new TokenStack(0, 3, Tone.Dark));    // C: never visited
+
+            var go = new GameObject("GameControllerUnderTest");
+            try
+            {
+                var controller = go.AddComponent<GameController>();
+                SetPrivate(controller, "_gameState", _gameState);
+
+                var clicked = new SpaceId(1, 3);
+                var executed = new SpaceId(1, 2);
+
+                Invoke(controller, "PushMoveUndo", new SpaceId(1, 1), clicked, 2, 0);
+                Assert.AreEqual(clicked, UndoField<SpaceId>(controller, "To"),
+                    "Precondition: the speculative frame holds the clicked destination");
+
+                Invoke(controller, "RetargetMoveUndoPresentation", executed);
+
+                Assert.AreEqual(executed, UndoField<SpaceId>(controller, "To"),
+                    "The reverse tween must start from the space the chain actually reached");
+                Assert.AreEqual(new SpaceId(1, 1), UndoField<SpaceId>(controller, "From"),
+                    "The home space is unchanged");
+                Assert.AreEqual(2, UndoField<int>(controller, "Light"), "Flying Light count is unchanged");
+                Assert.AreEqual(0, UndoField<int>(controller, "Dark"), "Flying Dark count is unchanged");
+                Assert.IsTrue(UndoField<bool>(controller, "HasAnimation"), "Still an animated frame");
+
+                // State restoration semantics must be untouched by a presentation fix.
+                var snapshot = UndoField<GameState>(controller, "State");
+                Assert.IsNotNull(snapshot, "The pre-move snapshot survives retargeting");
+                var snapBoard = snapshot.GetBoard(1);
+                Assert.AreEqual(2, snapBoard.GetStack(1).LightCount, "Snapshot still holds the pre-move source");
+                Assert.AreEqual(4, snapBoard.GetStack(2).DarkCount, "Snapshot still holds B pre-clash");
+                Assert.AreEqual(3, snapBoard.GetStack(3).DarkCount, "Snapshot still holds the untouched C");
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        /// The reverse tween hides the counters this move deposited so the flying
+        /// stack isn't visually duplicated. Deriving that from the snapshot diff
+        /// rather than the flying counts is what stops it erasing counters the
+        /// move never placed.
+        [Test]
+        public void ReverseTweenDrain_RemovesOnlyWhatTheMoveDeposited()
+        {
+            // Normal landing: 2 Light arrived on a 1-Light stack — hide the 2.
+            var landed = GameController.BuildReverseTweenDrain(
+                new TokenStack(3, 0, Tone.Light), new TokenStack(1, 0, Tone.Light), 2, 0);
+            Assert.AreEqual(1, landed.LightCount, "Only the pre-move counters stay visible");
+            Assert.AreEqual(0, landed.DarkCount);
+
+            // Clash terminus: 2 Light annihilated 2 of 4 Dark. The 2 survivors are
+            // the opponent's and must remain displayed.
+            var clash = GameController.BuildReverseTweenDrain(
+                new TokenStack(0, 2, Tone.Dark), new TokenStack(0, 4, Tone.Dark), 2, 0);
+            Assert.AreEqual(0, clash.LightCount);
+            Assert.AreEqual(2, clash.DarkCount, "Opponent survivors are not the mover's to hide");
+
+            // Unvisited space (the regression Codex flagged): nothing was deposited,
+            // so nothing may be hidden even though the stack is flying 1L+1D.
+            var untouched = GameController.BuildReverseTweenDrain(
+                new TokenStack(2, 2, Tone.Dark), new TokenStack(2, 2, Tone.Dark), 1, 1);
+            Assert.AreEqual(2, untouched.LightCount, "Unrelated Light counters stay put");
+            Assert.AreEqual(2, untouched.DarkCount, "Unrelated Dark counters stay put");
+
+            // No snapshot stack (placement-era frames): fall back to the flying counts,
+            // clamped to what is actually there.
+            var fallback = GameController.BuildReverseTweenDrain(
+                new TokenStack(1, 0, Tone.Light), null, 5, 0);
+            Assert.AreEqual(0, fallback.LightCount, "Clamped — never removes more than exists");
+            Assert.IsNull(GameController.BuildReverseTweenDrain(null, null, 1, 1),
+                "No live stack, nothing to display");
+        }
+
+        /// The retarget has to be wired into the Local execution path after the
+        /// endpoint resolves and before the forward tween, and the reverse tween
+        /// has to consume the snapshot-diff drain. Both call sites live in private
+        /// MonoBehaviour methods that need a live scene, so this pins the wiring
+        /// structurally while the two tests above cover the behaviour.
+        [Test]
+        public void UndoPresentationFix_IsWiredIntoTheExecutionAndTweenPaths()
+        {
+            var text = File.ReadAllText(Path.Combine(
+                Application.dataPath, "_Project", "Scripts", "Scripts", "GameController.cs"));
+
+            int localIndex = text.IndexOf("private void ExecuteStackMove(", System.StringComparison.Ordinal);
+            int networkIndex = text.IndexOf("private void ExecuteStackMoveNetwork(", System.StringComparison.Ordinal);
+            Assert.Greater(localIndex, -1, "Local execution path not found");
+            var localBody = text.Substring(localIndex, networkIndex - localIndex);
+
+            int retarget = localBody.IndexOf("RetargetMoveUndoPresentation(animationEnd);", System.StringComparison.Ordinal);
+            int play = localBody.IndexOf("MovingCounter.Play(", System.StringComparison.Ordinal);
+            Assert.Greater(retarget, -1, "Local must retarget the undo frame to the executed endpoint");
+            Assert.Greater(play, -1, "Local must still play the forward tween");
+            Assert.Less(retarget, play, "Retarget must happen before the forward animation starts");
+
+            int tween = text.IndexOf("private void PlayReverseMoveTween(", System.StringComparison.Ordinal);
+            Assert.Greater(tween, -1, "Reverse tween not found");
+            var tweenBody = text.Substring(tween, text.IndexOf("private void OnUndoTweenComplete(", System.StringComparison.Ordinal) - tween);
+            Assert.That(tweenBody, Does.Contain("BuildReverseTweenDrain("),
+                "The reverse tween must derive its drain from the pre-move snapshot");
+            Assert.That(tweenBody, Does.Not.Contain("_gameState.CopyFrom("),
+                "The reverse tween must not take over state restoration");
+        }
+
+        // -- Reflection helpers (private controller internals) --------------
+
+        private const BindingFlags Hidden =
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+        private static void SetPrivate(object target, string field, object value) =>
+            target.GetType().GetField(field, Hidden).SetValue(target, value);
+
+        private static void Invoke(object target, string method, params object[] args) =>
+            target.GetType().GetMethod(method, Hidden).Invoke(target, args);
+
+        private static T UndoField<T>(object controller, string field)
+        {
+            var stack = controller.GetType().GetField("_undoStack", Hidden).GetValue(controller);
+            var frame = stack.GetType().GetMethod("Peek").Invoke(stack, null);
+            Assert.IsNotNull(frame, "Expected a pending undo frame");
+            return (T)frame.GetType().GetField(field, Hidden).GetValue(frame);
         }
     }
 }
