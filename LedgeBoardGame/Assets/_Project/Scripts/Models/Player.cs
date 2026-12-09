@@ -62,6 +62,31 @@ namespace Magi.LedgeBoardGame.Models
             return players;
         }
 
+        /// Copies every persisted seat field from an authoritative source onto
+        /// this instance, in place. Used by both branches of
+        /// GameState.CopyFrom — the grow-to-match branch that appends new seats
+        /// and the reconciliation loop that refreshes seats the client already
+        /// knows about — so the two can never disagree about which fields a
+        /// full-snapshot apply carries. Before this existed the reconciliation
+        /// loop copied only IsEliminated/IsConnected, so a server-side rename
+        /// (or any BoardId/IsHuman correction) landed on freshly grown seats
+        /// but silently never reached pre-existing ones.
+        ///
+        /// In place rather than replacing the list element: views and HUD
+        /// widgets cache Player references, so swapping instances on every
+        /// snapshot would strand them on a detached object.
+        public void CopyFrom(Player other)
+        {
+            if (other == null) return;
+
+            Id = other.Id;
+            Name = other.Name;
+            BoardId = other.BoardId;
+            IsHuman = other.IsHuman;
+            IsEliminated = other.IsEliminated;
+            IsConnected = other.IsConnected;
+        }
+
         public override string ToString()
         {
             var status = IsEliminated ? " (Eliminated)" : "";

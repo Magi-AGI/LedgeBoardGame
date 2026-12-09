@@ -110,5 +110,137 @@ namespace Magi.LedgeBoardGame.Tests.EditMode
             for (int i = 1; i < 6; i++)
                 Assert.IsFalse(client.Players[i].IsConnected, $"Player[{i}] should be disconnected");
         }
+
+        // -- Existing-seat identity reconciliation (F4) -------------------
+
+        /// The defect: CopyFrom's grow-to-match branch copied every seat field
+        /// (including Name) when APPENDING a seat, but the reconciliation loop
+        /// for seats the client already had refreshed only IsEliminated and
+        /// IsConnected. A full authoritative snapshot carrying a renamed seat
+        /// therefore landed on newly grown seats and was silently dropped for
+        /// every pre-existing one, so the HUD kept rendering the stale
+        /// "PlayerN" placeholder for already-known seats.
+        [Test]
+        public void CopyFrom_ExistingSeats_AdoptAuthoritativeName()
+        {
+            var client = new GameState(Player.BuildDefaultRoster(4), null);
+            var server = new GameState(Player.BuildDefaultRoster(4), null);
+            server.Players[1].Name = "Lake";
+            server.Players[3].Name = "Ada";
+
+            client.CopyFrom(server);
+
+            Assert.AreEqual("Lake", client.Players[1].Name, "Existing seat 1 should adopt the snapshot name");
+            Assert.AreEqual("Ada", client.Players[3].Name, "Existing seat 3 should adopt the snapshot name");
+            Assert.AreEqual("Player1", client.Players[0].Name, "Untouched seats keep their name");
+        }
+
+        /// Growth and reconciliation must agree about the field set. One
+        /// snapshot that both renames a known seat and announces new seats has
+        /// to carry names on both sides of that boundary.
+        [Test]
+        public void CopyFrom_MixedGrowthAndReconciliation_CarriesNamesOnBothPaths()
+        {
+            var client = new GameState(Player.BuildDefaultRoster(2), null);
+            var server = new GameState(Player.BuildDefaultRoster(5), null);
+            server.Players[0].Name = "Known";
+            server.Players[4].Name = "Appended";
+
+            client.CopyFrom(server);
+
+            Assert.AreEqual(5, client.Players.Count);
+            Assert.AreEqual("Known", client.Players[0].Name, "Reconciled seat name");
+            Assert.AreEqual("Appended", client.Players[4].Name, "Grown seat name");
+        }
+
+        [Test]
+        public void CopyFrom_ExistingSeats_AdoptAuthoritativeIsHumanAndKeepBoardId()
+        {
+            var client = new GameState(Player.BuildDefaultRoster(3), null);
+            var server = new GameState(Player.BuildDefaultRoster(3), null);
+            server.Players[2].IsHuman = false;
+            // Perturb the client's seat->board mapping so the assertion below
+            // actually exercises the copy. With both rosters built identically
+            // it passed even when CopyFrom omitted BoardId entirely.
+            client.Players[1].BoardId = 99;
+            client.Players[2].BoardId = 99;
+
+            client.CopyFrom(server);
+
+            Assert.IsFalse(client.Players[2].IsHuman, "IsHuman is part of a full-snapshot apply");
+            for (int i = 0; i < 3; i++)
+                Assert.AreEqual(i, client.Players[i].BoardId, $"Player[{i}] BoardId stays authoritative");
+        }
+
+        /// Reconciliation mutates the existing Player instances rather than
+        /// replacing list entries: HUD widgets and board views cache Player
+        /// references, so swapping instances per snapshot would strand them on
+        /// detached objects.
+        [Test]
+        public void CopyFrom_ExistingSeats_PreserveInstanceIdentity()
+        {
+            var client = new GameState(Player.BuildDefaultRoster(3), null);
+            var server = new GameState(Player.BuildDefaultRoster(3), null);
+            server.Players[0].Name = "Renamed";
+            var cachedSeatZero = client.Players[0];
+
+            client.CopyFrom(server);
+
+            Assert.AreSame(cachedSeatZero, client.Players[0], "Seat instance should be updated in place");
+            Assert.AreEqual("Renamed", cachedSeatZero.Name, "The cached reference must see the new name");
+        }
+
+        /// The real network path: ToSpecState -> FromSpecState -> CopyFrom.
+        /// A rename echoed through an authoritative snapshot has to reach a
+        /// seat the client already knew about.
+        [Test]
+        public void CopyFrom_ViaSpecStateRoundTrip_PropagatesRenameToKnownSeat()
+        {
+            var client = new GameState(Player.BuildDefaultRoster(4, initiallyConnected: true), null);
+            var server = new GameState(Player.BuildDefaultRoster(4, initiallyConnected: false), null);
+            server.Players[2].Name = "Renamed-Over-Wire";
+            server.Players[2].IsConnected = true;
+
+            var inflated = GameState.FromSpecState(server.ToSpecState());
+            client.CopyFrom(inflated);
+
+            Assert.AreEqual("Renamed-Over-Wire", client.Players[2].Name);
+            Assert.IsTrue(client.Players[2].IsConnected, "Presence still reconciles as before");
+            Assert.IsFalse(client.Players[0].IsConnected, "Unrelated seats keep snapshot presence");
+        }
+
+        /// Player.CopyFrom is the single definition both CopyFrom branches use.
+        [Test]
+        public void PlayerCopyFrom_CopiesEveryPersistedSeatField()
+        {
+            var target = new Player(1, "Stale", 0);
+            var source = new Player(7, "Fresh", 3)
+            {
+                IsEliminated = true,
+                IsHuman = false,
+                IsConnected = false
+            };
+
+            target.CopyFrom(source);
+
+            Assert.AreEqual(7, target.Id);
+            Assert.AreEqual("Fresh", target.Name);
+            Assert.AreEqual(3, target.BoardId);
+            Assert.IsTrue(target.IsEliminated);
+            Assert.IsFalse(target.IsHuman);
+            Assert.IsFalse(target.IsConnected);
+        }
+
+        [Test]
+        public void PlayerCopyFrom_NullSource_LeavesTargetUnchanged()
+        {
+            var target = new Player(2, "Keep", 1);
+
+            target.CopyFrom(null);
+
+            Assert.AreEqual(2, target.Id);
+            Assert.AreEqual("Keep", target.Name);
+            Assert.AreEqual(1, target.BoardId);
+        }
     }
 }

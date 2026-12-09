@@ -1502,6 +1502,11 @@ namespace Magi.LedgeBoardGame
             int darkLeftOrigin = 0;
             var hopOrigin = from;
             int successfulHops = 0;
+            // Did the LAST traversed hop actually land counters? A clash-only
+            // final hop traverses (so it still drives the log/animation to its
+            // destination) but leaves none of the mover's counters there, which
+            // changes cross-board visitor presentation.
+            bool finalHopLanded = false;
             // Seat is latched BEFORE the first MoveToken call. GameRules.MoveToken
             // never transitions turns on its own (only EndTurn does), but taking
             // the reading once up front keeps the shadow submissions on the right
@@ -1519,18 +1524,24 @@ namespace Magi.LedgeBoardGame
                 var hopTarget = path[hop];
                 int hopLight = 0;
                 int hopDark = 0;
+                int landedLight = 0;
+                int landedDark = 0;
                 for (int i = 0; i < lightCarried; i++)
                 {
-                    if (_rules.MoveToken(_gameState, hopOrigin, hopTarget, Tone.Light) == null) break;
+                    var resolved = _rules.MoveToken(_gameState, hopOrigin, hopTarget, Tone.Light);
+                    if (resolved == null) break;
                     hopLight++;
+                    if (GameRules.MoveLanded(resolved)) landedLight++;
                     // One shadow submission per single-counter commit — matches the
                     // one-action-per-MoveToken shape the server rules adapter sees.
                     _shadowSink?.ShadowMove(moverSeatIndex, BuildCurrentSpecState(), hopOrigin, hopTarget, Tone.Light);
                 }
                 for (int i = 0; i < darkCarried; i++)
                 {
-                    if (_rules.MoveToken(_gameState, hopOrigin, hopTarget, Tone.Dark) == null) break;
+                    var resolved = _rules.MoveToken(_gameState, hopOrigin, hopTarget, Tone.Dark);
+                    if (resolved == null) break;
                     hopDark++;
+                    if (GameRules.MoveLanded(resolved)) landedDark++;
                     _shadowSink?.ShadowMove(moverSeatIndex, BuildCurrentSpecState(), hopOrigin, hopTarget, Tone.Dark);
                 }
 
@@ -1539,13 +1550,42 @@ namespace Magi.LedgeBoardGame
                 // Record how many left the original source at the first successful hop;
                 // subsequent hops carry forward whatever survived ResolveEntry clashes
                 // plus any same-tone counters picked up at each pass-through space.
+                // Counters that clashed still LEFT the source, so this is recorded
+                // before the landed check below.
                 if (hop == 0)
                 {
                     lightLeftOrigin = hopLight;
                     darkLeftOrigin = hopDark;
                 }
 
+                // The hop was TRAVERSED: the counters left hopOrigin and resolved
+                // at hopTarget, whether they landed there or annihilated on
+                // arrival. Presentation state is therefore advanced here, BEFORE
+                // the landed check below — the event log, the animation endpoint
+                // and the waypoint count all describe where the counters actually
+                // went. Recording it after the clash-only break reported a
+                // zero-distance "from → from" move and tweened on the source tile.
                 successfulHops = hop + 1;
+                hopOrigin = hopTarget;
+
+                // Clash-only hop: our counters annihilated 1-to-1 and none landed,
+                // so the mover does not CONTROL hopTarget and cannot continue the
+                // path from here. Same guard, same shared GameRules.MoveLanded
+                // predicate, and the same position in the loop as
+                // ExecuteStackMoveNetwork — without it the chain walked on from an
+                // uncontrolled space and the next hop's carried count was read off
+                // a stack holding the OPPONENT's surviving counters.
+                if (landedLight + landedDark == 0)
+                {
+                    finalHopLanded = false;
+                    // Nothing of the mover's survived at hopTarget, so the flying
+                    // stack empties there. It must NOT inherit the carried count
+                    // off the destination stack: that stack is the opponent's.
+                    waypointStacks.Add((0, 0));
+                    break;
+                }
+
+                finalHopLanded = true;
 
                 // Carried count for the next hop is the full stack sitting at hopTarget —
                 // post-pickup, post-clash. Using board state here means a 3-stack passing
@@ -1556,7 +1596,6 @@ namespace Magi.LedgeBoardGame
                 lightCarried = targetStack?.LightCount ?? hopLight;
                 darkCarried = targetStack?.DarkCount ?? hopDark;
                 waypointStacks.Add((lightCarried, darkCarried));
-                hopOrigin = hopTarget;
             }
 
             if (lightLeftOrigin + darkLeftOrigin == 0)
@@ -1577,13 +1616,33 @@ namespace Magi.LedgeBoardGame
             // successful hop), not necessarily the clicked destination. If the chain
             // failed partway, animate only up to the last successful hop.
             var animationEnd = hopOrigin;
+
+            // PushMoveUndo ran BEFORE execution with the CLICKED destination, but a
+            // chain truncated by a clash-only hop never touched that space. Left
+            // alone, Undo tweens home from a space the counters never reached and
+            // drains its displayed counters — for A->B->C annihilated at B, from C,
+            // whose counters belong to someone else. Presentation fields only: the
+            // frame's pre-move snapshot is untouched, so ApplyUndoState still
+            // restores the exact prior state.
+            RetargetMoveUndoPresentation(animationEnd);
+
             var mover = _gameState.GetCurrentPlayer();
             if (mover != null)
             {
                 LogEvent($"{mover.Name} moved {FormatStackCounts(lightMoved, darkMoved)}: {FormatSpace(from)} → {FormatSpace(animationEnd)}");
             }
             // Local/hot-seat only — see TryShowCrossBoardVisitor's contract.
-            TryShowCrossBoardVisitor(from, animationEnd);
+            // A clash-only final hop leaves zero visitor counters on the host
+            // board, so there is nothing to attribute: showing the pill/glow
+            // would mark a space the visitor does not occupy or control.
+            if (finalHopLanded)
+            {
+                TryShowCrossBoardVisitor(from, animationEnd);
+            }
+            else
+            {
+                ClearAllVisitorStates();
+            }
             ClearMovementSelection();
             UpdateStatusUI();
             if (fromView != null)
@@ -1707,7 +1766,7 @@ namespace Magi.LedgeBoardGame
                     var resolved = _rules.MoveToken(speculative, hopOrigin, hopTarget, Tone.Light);
                     if (resolved == null) break;
                     hopLight++;
-                    if (resolved.Result != MoveResult.Clear) landedLight++;
+                    if (GameRules.MoveLanded(resolved)) landedLight++;
                     if (_shadowSink != null
                         && _shadowSink.SubmitMove(seatIndex, hopOrigin, hopTarget, Tone.Light))
                     {
@@ -1725,7 +1784,7 @@ namespace Magi.LedgeBoardGame
                     var resolved = _rules.MoveToken(speculative, hopOrigin, hopTarget, Tone.Dark);
                     if (resolved == null) break;
                     hopDark++;
-                    if (resolved.Result != MoveResult.Clear) landedDark++;
+                    if (GameRules.MoveLanded(resolved)) landedDark++;
                     if (_shadowSink != null
                         && _shadowSink.SubmitMove(seatIndex, hopOrigin, hopTarget, Tone.Dark))
                     {
@@ -1741,12 +1800,24 @@ namespace Magi.LedgeBoardGame
 
                 if (hopLight + hopDark == 0) break;
 
+                // The hop was TRAVERSED (submitted and resolved at hopTarget),
+                // so the narration/tween endpoint advances here, BEFORE the
+                // landed check. A clash-only hop still moved counters off
+                // hopOrigin and annihilated at hopTarget; leaving lastReachedHop
+                // behind made the echo narration and PlayNetworkMoveTween report
+                // a zero-distance "from → from" move.
+                hopOrigin = hopTarget;
+                lastReachedHop = hopTarget;
+                successfulHops = hop + 1;
+
                 // Clash-only hop: counters were submitted (server will echo the
-                // clash) but none of ours landed, so the player did not arrive
-                // at hopTarget and cannot continue the path from here. Matches
-                // IsSpaceControlled's Clear-excludes-control invariant; without
-                // this, lastReachedHop would drift forward to a space the
-                // player didn't actually reach and "partial" logs would lie.
+                // clash) but none of ours landed, so the player does not CONTROL
+                // hopTarget and cannot continue the path from here. Matches
+                // IsSpaceControlled's Clear-excludes-control invariant via the
+                // shared GameRules.MoveLanded predicate; without this,
+                // carriedLight/carriedDark for the next hop would be read off a
+                // stack holding the OPPONENT's surviving counters. The Local
+                // path applies the identical guard at the identical point.
                 if (landedLight + landedDark == 0) break;
 
                 // Next hop carries the full stack at hopTarget — post-clash,
@@ -1756,9 +1827,6 @@ namespace Magi.LedgeBoardGame
                 var targetStack = targetBoard?.GetStack(hopTarget.Id);
                 carriedLight = targetStack?.LightCount ?? hopLight;
                 carriedDark = targetStack?.DarkCount ?? hopDark;
-                hopOrigin = hopTarget;
-                lastReachedHop = hopTarget;
-                successfulHops = hop + 1;
             }
 
             if (totalLightSubmitted + totalDarkSubmitted > 0)
@@ -2693,6 +2761,62 @@ namespace Magi.LedgeBoardGame
             });
         }
 
+        /// Points the pending move frame's reverse-tween presentation at the space
+        /// the chain actually terminated on, which is not the clicked destination
+        /// when a clash-only hop truncated the path. Presentation metadata only:
+        /// State is deliberately left as the pre-move clone, so undo restoration
+        /// semantics are unchanged.
+        private void RetargetMoveUndoPresentation(SpaceId executedTo)
+        {
+            if (_undoStack.Count == 0)
+                return;
+
+            var frame = _undoStack.Peek();
+            if (!frame.HasAnimation)
+                return;
+
+            frame.To = executedTo;
+            _undoStack.Pop();
+            _undoStack.Push(frame);
+        }
+
+        /// What the undo start space should display while the stack flies home:
+        /// the live stack minus whatever THIS move deposited there, derived by
+        /// diffing the live board against the frame's pre-move snapshot. The old
+        /// code removed the flying counts unconditionally, which erased counters
+        /// the move never put there — on a clash-only terminus the survivors are
+        /// the opponent's, and draining them misreports the board mid-tween.
+        /// Falls back to the flying counts when no snapshot stack is available.
+        public static TokenStack BuildReverseTweenDrain(
+            TokenStack live, TokenStack beforeMove, int flyingLight, int flyingDark)
+        {
+            if (live == null)
+                return null;
+
+            int drainLight;
+            int drainDark;
+            if (beforeMove == null)
+            {
+                drainLight = flyingLight;
+                drainDark = flyingDark;
+            }
+            else
+            {
+                drainLight = live.LightCount - beforeMove.LightCount;
+                drainDark = live.DarkCount - beforeMove.DarkCount;
+            }
+
+            if (drainLight < 0) drainLight = 0;
+            if (drainDark < 0) drainDark = 0;
+            if (drainLight > live.LightCount) drainLight = live.LightCount;
+            if (drainDark > live.DarkCount) drainDark = live.DarkCount;
+
+            var draining = live.Clone();
+            for (int i = 0; i < drainLight; i++) draining.RemoveOne(Tone.Light);
+            for (int i = 0; i < drainDark; i++) draining.RemoveOne(Tone.Dark);
+            return draining;
+        }
+
         /// Local mid-turn rewind. Only valid when this client holds the current turn
         /// (IsLocalSeatsTurn()) — the undo stack is a per-seat, pre-submit buffer and
         /// cannot rewind commits made by another player. Under the future server-
@@ -2807,13 +2931,10 @@ namespace Magi.LedgeBoardGame
             if (toView != null)
             {
                 var destStack = _gameState.GetBoard(frame.To.BoardId)?.GetStack(frame.To.Id);
-                if (destStack != null)
-                {
-                    var draining = destStack.Clone();
-                    for (int i = 0; i < frame.Light; i++) draining.RemoveOne(Tone.Light);
-                    for (int i = 0; i < frame.Dark; i++) draining.RemoveOne(Tone.Dark);
+                var beforeMove = frame.State?.GetBoard(frame.To.BoardId)?.GetStack(frame.To.Id);
+                var draining = BuildReverseTweenDrain(destStack, beforeMove, frame.Light, frame.Dark);
+                if (draining != null)
                     toView.UpdateTokenDisplay(draining);
-                }
             }
 
             _moveInProgress = true;

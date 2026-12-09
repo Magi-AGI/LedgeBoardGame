@@ -8,9 +8,10 @@
 - Do not edit or commit generated folders: `LedgeBoardGame/Library/`, `LedgeBoardGame/Logs/`, `LedgeBoardGame/obj/`, `LedgeBoardGame/UserSettings/`.
 
 ## Build, Test, and Development Commands
-- Unity version is pinned in `LedgeBoardGame/ProjectSettings/ProjectVersion.txt` (currently 6000.3.4f1). Open the folder in that Editor via Unity Hub.
+- Unity version is pinned in `LedgeBoardGame/ProjectSettings/ProjectVersion.txt` (currently 6000.4.2f1). That file is the authority; this document is only a convenience copy, so prefer the pinned value if the two ever disagree. Open the folder in that Editor via Unity Hub.
 - Run EditMode tests (Windows example):
-  `"C:\\Program Files\\Unity\\Hub\\Editor\\6000.3.4f1\\Editor\\Unity.exe" -batchmode -quit -projectPath "%CD%\\LedgeBoardGame" -runTests -testPlatform EditMode -logFile "LedgeBoardGame\\Logs\\editmode.log" -testResults "LedgeBoardGame\\Logs\\results.xml"`
+  `"C:\\Program Files\\Unity\\Hub\\Editor\\6000.4.2f1\\Editor\\Unity.exe" -batchmode -projectPath "%CD%\\LedgeBoardGame" -runTests -testPlatform EditMode -logFile "LedgeBoardGame\\Logs\\editmode.log" -testResults "LedgeBoardGame\\Logs\\results.xml"`
+  Do not add `-quit` to a `-runTests` invocation: it can end the process after import/compile before the Test Runner writes the results XML. The run exits on its own when testing finishes. Treat the exported XML as the verdict, not the exit code.
 - Optional compile for IDE feedback: `dotnet build LedgeBoardGame/LedgeBoardGame.sln` (requires the pinned Unity installed so references resolve).
 
 ## Coding Style & Naming Conventions
